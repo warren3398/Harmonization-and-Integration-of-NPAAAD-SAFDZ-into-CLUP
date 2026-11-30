@@ -3,7 +3,9 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 from collections import OrderedDict, defaultdict
+from contextlib import closing
 from math import floor, isfinite, log10
 from pathlib import Path
 
@@ -322,6 +324,43 @@ def save_tile_masks(path, masks):
         file.write(sh.to_wkb(sh.GeometryCollection(shapes)))
 
 
+class TableZoneIndex:
+    """Read a zoning layer once and query its local pieces from a disk-backed index."""
+
+    def __init__(self, database, source, role, province, boundary, qa, check):
+        self.database = database
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute('CREATE TABLE shapes (id INTEGER PRIMARY KEY, code TEXT, geometry BLOB)')
+            connection.execute('CREATE VIRTUAL TABLE extent USING rtree(id, xmin, xmax, ymin, ymax)')
+            rows = source_rows(source, role, province, qa, check, bound=boundary, prepared=True)
+            for code, geometry, _ in rows:
+                for part in sh.get_parts(geometry):
+                    xmin, ymin, xmax, ymax = part.bounds
+                    cursor = connection.execute('INSERT INTO shapes(code, geometry) VALUES (?, ?)',
+                                                (code, sh.to_wkb(part)))
+                    connection.execute('INSERT INTO extent VALUES (?, ?, ?, ?, ?)',
+                                       (cursor.lastrowid, xmin, xmax, ymin, ymax))
+
+    def clip(self, boundary):
+        xmin, ymin, xmax, ymax = boundary.bounds
+        sh.prepare(boundary)
+        with closing(sqlite3.connect(self.database)) as connection:
+            rows = connection.execute(
+                'SELECT code, geometry FROM extent JOIN shapes USING (id) '
+                'WHERE extent.xmin <= ? AND extent.xmax >= ? AND extent.ymin <= ? AND extent.ymax >= ? '
+                'ORDER BY id', (xmax, xmin, ymax, ymin))
+            for code, data in rows:
+                geometry = sh.from_wkb(data)
+                if not boundary.intersects(geometry):
+                    continue
+                piece = geometry if boundary.covers(geometry) else geom_polygon(geometry.intersection(boundary))
+                if piece.area > 0:
+                    yield code, piece, {}
+
+    def clear(self):
+        self.database.unlink()
+
+
 class TileClaims:
     """Track disjoint crop claims without dissolving the entire tile on each insert."""
 
@@ -429,6 +468,7 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
         sh.prepare(boundary)
     zone_files = {}
     zone_indices = {}
+    table_zone_indices = {}
     zone_schemas = {}
     for index, role in enumerate(required):
         meta = row['zones'][role]
@@ -436,7 +476,7 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
         check()
         qa['zone_objects'][role] = {key: meta[key] for key in ('Key', 'ETag')}
         zone_files[role] = sources.file(ZONES, meta['Key'], meta)
-        if focused and row.get('municipality'):
+        if focused and row.get('municipality') and not table_output:
             progress(12 + 12 * index, f'Indexing {role.upper()} within the selected boundary')
             index_qa = {'repaired_geometries': 0}
             zone_index = local_zone_index(zone_files[role], role, province, index_qa, check)
@@ -497,7 +537,9 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
         tile_qa = {'repaired_geometries': 0, 'source_overlap_ha': {}}
         areas = {}
         for role, path in zone_files.items():
-            if role in zone_indices:
+            if role in table_zone_indices:
+                records = table_zone_indices[role].clip(local)
+            elif role in zone_indices:
                 records = local_zone_rows(zone_indices[role], local)
             else:
                 if role not in zone_schemas:
@@ -629,9 +671,15 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
         if archive_bounds is not None and all(extent is not None for _, extent in extents):
             archive_bounds[archive_key] = extents
     if table_output:
-        progress(87, 'Calculating crop hectares by zone')
+        for index, (role, path) in enumerate(zone_files.items()):
+            progress(87 + index, f'Indexing {role.upper()} geometry for the table')
+            check()
+            table_zone_indices[role] = TableZoneIndex(out / f'table-{role}.sqlite', path, role, province,
+                                                      boundary, qa, check)
         occupied_area = 0.
-        for tile, pieces in occupied.items():
+        for number, (tile, pieces) in enumerate(occupied.items(), 1):
+            if number == 1 or number % 5 == 0:
+                progress(90, f'Calculating crop hectares by zone ({number} tiles)')
             check()
             x, y = tile
             cell = box(x * cell_size, y * cell_size, (x + 1) * cell_size, (y + 1) * cell_size)
@@ -649,7 +697,8 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
     if store_geometry and not export_path.exists():
         frame = gpd.GeoDataFrame({'crop_name': [], 'assessment': [], 'area_ha': []}, geometry=[], crs=CRS_AREA)
         pyogrio.write_dataframe(frame, export_path, layer='assessment', geometry_type='MultiPolygon')
-    progress(87, 'Summarizing crop hectares' if focused else 'Calculating area of the protection layers')
+    progress(93 if table_output else 87,
+             'Summarizing crop hectares' if focused else 'Calculating area of the protection layers')
     qa['assessment_area_ha'] = boundary.area / 10000
     qa['province_area_ha'] = qa['assessment_area_ha']
     occupied.clear()
@@ -669,6 +718,8 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
                                           for role in required}
     if mask_directory is not None:
         shutil.rmtree(mask_directory)
+    for index in table_zone_indices.values():
+        index.clear()
     qa['area_reconciliation_ha'] = abs(sum(s['Total mapped'] for s in stats.values()) -
                                       occupied_area)
     for totals in stats.values():
