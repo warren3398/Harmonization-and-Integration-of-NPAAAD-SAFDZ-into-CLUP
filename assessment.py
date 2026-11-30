@@ -322,8 +322,34 @@ def save_tile_masks(path, masks):
         file.write(sh.to_wkb(sh.GeometryCollection(shapes)))
 
 
+class TileClaims:
+    """Track disjoint crop claims without dissolving the entire tile on each insert."""
+
+    def __init__(self, shapes=(), crops=()):
+        self.shapes = list(shapes)
+        self.crops = list(crops)
+        self.indexed = len(self.shapes)
+        self.tree = sh.STRtree(self.shapes)
+        self.coordinates = sum(sh.get_num_coordinates(shape) for shape in self.shapes)
+
+    def claim(self, portion, crop):
+        touching = [self.shapes[i] for i in self.tree.query(portion, predicate='intersects')]
+        recent = self.shapes[self.indexed:]
+        if recent:
+            touching.extend(shape for shape, overlap in zip(recent, sh.intersects(portion, recent)) if overlap)
+        remaining = geom_polygon(portion.difference(sh.union_all(touching))) if touching else portion
+        if not remaining.is_empty:
+            self.shapes.append(remaining)
+            self.crops.append(crop)
+            self.coordinates += sh.get_num_coordinates(remaining)
+            if len(self.shapes) - self.indexed >= 128:
+                self.tree = sh.STRtree(self.shapes)
+                self.indexed = len(self.shapes)
+        return remaining
+
+
 class TableTileCoverage:
-    """Keep a bounded cache of crop coverage while preserving overlap order."""
+    """Keep a bounded cache of exact crop claims for regional tables."""
 
     def __init__(self, directory):
         self.directory = directory
@@ -335,31 +361,41 @@ class TableTileCoverage:
         x, y = tile
         return self.directory / f'{x}_{y}.wkb'
 
-    def get(self, tile):
-        if tile in self.cache:
-            self.cache.move_to_end(tile)
-            return self.cache[tile][0]
-        path = self.path(tile)
-        return sh.from_wkb(path.read_bytes()) if path.exists() else None
+    def claim(self, tile, portion, crop):
+        claims = self.cache.pop(tile, None)
+        if claims is not None:
+            self.coordinates -= claims.coordinates
+        else:
+            path = self.path(tile)
+            if path.exists():
+                with path.open('rb') as file:
+                    crops = json.loads(file.readline())
+                    claims = TileClaims(sh.from_wkb(file.read()).geoms, crops)
+            else:
+                claims = TileClaims()
+        remaining = claims.claim(portion, crop)
+        while self.cache and (len(self.cache) >= 32 or self.coordinates + claims.coordinates > 200_000):
+            oldest, previous = self.cache.popitem(last=False)
+            with self.path(oldest).open('wb') as file:
+                file.write(json.dumps(previous.crops).encode() + b'\n')
+                file.write(sh.to_wkb(sh.GeometryCollection(previous.shapes)))
+            self.coordinates -= previous.coordinates
+        self.cache[tile] = claims
+        self.coordinates += claims.coordinates
+        return remaining
 
-    def __setitem__(self, tile, shape):
-        previous = self.cache.pop(tile, None)
-        if previous is not None:
-            self.coordinates -= previous[1]
-        size = sh.get_num_coordinates(shape)
-        while self.cache and (len(self.cache) >= 32 or self.coordinates + size > 200_000):
-            oldest, (geometry, points) = self.cache.popitem(last=False)
-            self.path(oldest).write_bytes(sh.to_wkb(geometry))
-            self.coordinates -= points
-        self.cache[tile] = shape, size
-        self.coordinates += size
-
-    def values(self):
-        yield from (shape for shape, _ in self.cache.values())
+    def items(self):
+        for tile, claims in self.cache.items():
+            yield tile, zip(claims.crops, claims.shapes)
         cached_paths = {self.path(tile) for tile in self.cache}
         for path in self.directory.iterdir():
-            if path not in cached_paths:
-                yield sh.from_wkb(path.read_bytes())
+            if path in cached_paths:
+                continue
+            with path.open('rb') as file:
+                crops = json.loads(file.readline())
+                shapes = sh.from_wkb(file.read()).geoms
+            x, y = map(int, path.stem.split('_'))
+            yield (x, y), zip(crops, shapes)
 
     def clear(self):
         self.cache.clear()
@@ -486,6 +522,58 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
     feature_count = 0
     matrix_areas = {role: defaultdict(lambda: defaultdict(float)) for role in required} if output == 'table' else {}
     store_geometry = not table_output
+    def tally(tile, cell, crop, remaining, raw=None, attrs=None):
+        nonlocal feature_count
+        masks = tile_masks(tile, cell)
+        s = stats[crop]
+        for role, crop_areas in matrix_areas.items():
+            for code, coverage in masks.get(role, {}).items():
+                if not code or coverage.is_empty or not coverage.intersects(remaining):
+                    continue
+                intersection_area = remaining.area if coverage.covers(remaining) else remaining.intersection(coverage).area
+                hectares = intersection_area / 10000
+                if hectares:
+                    column = code if code in ZONE_COLUMNS[role] else 'Others'
+                    crop_areas[crop][column] += hectares
+        np_zones = masks.get('npaaad', {})
+        sa_zones = masks.get('safdz', {})
+        if focused:
+            s['Total mapped'] += remaining.area / 10000
+            np_zones = {code: geom for code, geom in np_zones.items() if code in NP}
+            sa_zones = {code: geom for code, geom in sa_zones.items() if code in SA}
+        for np, piece in zone_partitions(remaining, np_zones):
+            for sa, result in zone_partitions(piece, sa_zones):
+                if focused and not (np or sa):
+                    continue
+                area = result.area / 10000
+                category = class_name(np, sa, mode)
+                if focused:
+                    s['Within selected zone(s)'] += area
+                    if mode == 'combined':
+                        category = 'Both' if np and sa else 'NPAAAD only' if np else 'SAFDZ only'
+                else:
+                    s['Total mapped'] += area
+                s[category] += area
+                if np in NP: s['Agricultural NPAAAD'] += area
+                if sa in SA: s['Agricultural SAFDZ'] += area
+                if np == 'F': s['Fragile agricultural land'] += area
+                if np == 'H': s['Forest / watershed'] += area
+                if np in VALID['npaaad'] - NP: s['Outside agricultural NPAAAD'] += area
+                if sa in VALID['safdz'] - SA: s['Outside agricultural SAFDZ'] += area
+                if area < .0001: qa['slivers_under_1m2'] += 1
+                feature_count += 1
+                if not store_geometry:
+                    continue
+                pending.append({'region': row['region'], 'province': row['name'], 'psgc': row['id'],
+                                'municipality': row.get('municipality_name') or attrs.get('Mun_Name'),
+                                'barangay': row.get('barangay_name'), 'lu_original': raw,
+                                'lu_code': str(land_use_code(attrs) or ''),
+                                'source_fid': str(attrs.get('ORIG_FID', '')), 'crop_name': crop,
+                                'npaaad_code': np, 'safdz_code': sa, 'assessment': category,
+                                'area_ha': area, 'data_year': '2020–2022', 'geometry': result})
+                if len(pending) >= 250:
+                    flush(pending, export_path)
+
     total = len(row['land'])
     bbox_cache = {}
     for index, meta in enumerate(sorted(row['land'], key=lambda m: m['Key'])):
@@ -524,65 +612,38 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
                     portion = geom if table_output and cell.covers(geom) else geom_polygon(geom.intersection(cell))
                     if not portion.area:
                         continue
-                    previous = occupied.get(tile)
-                    remaining = (geom_polygon(portion.difference(previous))
-                                 if previous is not None and previous.intersects(portion) else portion)
+                    if table_output:
+                        remaining = occupied.claim(tile, portion, crop)
+                    else:
+                        previous = occupied.get(tile)
+                        remaining = (geom_polygon(portion.difference(previous))
+                                     if previous is not None and previous.intersects(portion) else portion)
+                        if not remaining.is_empty:
+                            occupied[tile] = remaining if previous is None else sh.union(previous, remaining)
                     qa['land_overlap_ha'] += max(0., portion.area - remaining.area) / 10000
                     if remaining.is_empty:
                         continue
-                    occupied[tile] = remaining if previous is None else sh.union(previous, remaining)
-                    masks = tile_masks(tile, cell)
-                    s = stats[crop]
-                    for role, crop_areas in matrix_areas.items():
-                        for code, coverage in masks.get(role, {}).items():
-                            if not code or coverage.is_empty or not coverage.intersects(remaining):
-                                continue
-                            intersection_area = remaining.area if coverage.covers(remaining) else remaining.intersection(coverage).area
-                            hectares = intersection_area / 10000
-                            if hectares:
-                                column = code if code in ZONE_COLUMNS[role] else 'Others'
-                                crop_areas[crop][column] += hectares
-                    np_zones = masks.get('npaaad', {})
-                    sa_zones = masks.get('safdz', {})
-                    if focused:
-                        s['Total mapped'] += remaining.area / 10000
-                        np_zones = {code: geom for code, geom in np_zones.items() if code in NP}
-                        sa_zones = {code: geom for code, geom in sa_zones.items() if code in SA}
-                    for np, piece in zone_partitions(remaining, np_zones):
-                        for sa, result in zone_partitions(piece, sa_zones):
-                            if focused and not (np or sa):
-                                continue
-                            area = result.area / 10000
-                            category = class_name(np, sa, mode)
-                            if focused:
-                                s['Within selected zone(s)'] += area
-                                if mode == 'combined':
-                                    category = 'Both' if np and sa else 'NPAAAD only' if np else 'SAFDZ only'
-                            else:
-                                s['Total mapped'] += area
-                            s[category] += area
-                            if np in NP: s['Agricultural NPAAAD'] += area
-                            if sa in SA: s['Agricultural SAFDZ'] += area
-                            if np == 'F': s['Fragile agricultural land'] += area
-                            if np == 'H': s['Forest / watershed'] += area
-                            if np in VALID['npaaad'] - NP: s['Outside agricultural NPAAAD'] += area
-                            if sa in VALID['safdz'] - SA: s['Outside agricultural SAFDZ'] += area
-                            if area < .0001: qa['slivers_under_1m2'] += 1
-                            feature_count += 1
-                            if not store_geometry:
-                                continue
-                            pending.append({'region': row['region'], 'province': row['name'], 'psgc': row['id'],
-                                            'municipality': row.get('municipality_name') or attrs.get('Mun_Name'),
-                                            'barangay': row.get('barangay_name'), 'lu_original': raw,
-                                            'lu_code': str(land_use_code(attrs) or ''),
-                                            'source_fid': str(attrs.get('ORIG_FID', '')), 'crop_name': crop,
-                                            'npaaad_code': np, 'safdz_code': sa, 'assessment': category,
-                                            'area_ha': area, 'data_year': '2020–2022', 'geometry': result})
-                            if len(pending) >= 250:
-                                flush(pending, export_path)
+                    if store_geometry:
+                        tally(tile, cell, crop, remaining, raw, attrs)
         # ZIP archives can contain several layers. Cache only a complete set of extents.
         if archive_bounds is not None and all(extent is not None for _, extent in extents):
             archive_bounds[archive_key] = extents
+    if table_output:
+        progress(87, 'Calculating crop hectares by zone')
+        occupied_area = 0.
+        for tile, pieces in occupied.items():
+            check()
+            x, y = tile
+            cell = box(x * cell_size, y * cell_size, (x + 1) * cell_size, (y + 1) * cell_size)
+            by_crop = defaultdict(list)
+            for crop, shape in pieces:
+                by_crop[crop].append(shape)
+                occupied_area += shape.area / 10000
+            for crop, shapes in by_crop.items():
+                tally(tile, cell, crop, sh.union_all(shapes) if len(shapes) > 1 else shapes[0])
+        qa['table_geometry_counts'] = 'Counts describe grouped crop pieces by tile and zone.'
+    else:
+        occupied_area = sum(g.area for g in occupied.values()) / 10000
     flush(pending, export_path)
     qa['source_crop_labels'] = sorted(observed_crops)
     if store_geometry and not export_path.exists():
@@ -591,7 +652,6 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
     progress(87, 'Summarizing crop hectares' if focused else 'Calculating area of the protection layers')
     qa['assessment_area_ha'] = boundary.area / 10000
     qa['province_area_ha'] = qa['assessment_area_ha']
-    occupied_area = sum(g.area for g in occupied.values()) / 10000
     occupied.clear()
     mask_cache.clear()
     mask_coordinates = 0
@@ -729,6 +789,8 @@ def write_products(out, result, frame, province, output=None):
         diagnostics = workbook.create_sheet('Source diagnostics')
         polygon_label = 'Intersecting polygons for the selected crop' if qa.get('selected_crop_only') else 'Intersecting source polygons'
         diagnostics.append([polygon_label, qa.get('land_polygons', 0)])
+        if qa.get('table_geometry_counts'):
+            diagnostics.append(['Geometry counts', qa['table_geometry_counts']])
         crop_label = 'Recognized crops in filtered scan' if qa.get('selected_crop_only') else 'Recognized crops in area'
         diagnostics.append([crop_label, ', '.join(qa.get('source_crop_labels', []))])
         if not qa.get('selected_crop_only'):
@@ -949,6 +1011,8 @@ def regional_assessment(sources, rows, region, mode, selected, out, progress, ch
           'repaired_geometries': sum(i['repaired_geometries'] for i in summaries),
           'slivers_under_1m2': sum(i['slivers_under_1m2'] for i in summaries),
           'area_reconciliation_ha': sum(i['area_reconciliation_ha'] for i in summaries)}
+    if table_output:
+        qa['table_geometry_counts'] = 'Counts describe grouped crop pieces by tile and zone.'
     if selected_only:
         qa['selected_crop_only'] = True
     result = {'province': region, 'region': region, 'area': region, 'level': 'Nationwide' if region == 'Nationwide' else 'Region',
