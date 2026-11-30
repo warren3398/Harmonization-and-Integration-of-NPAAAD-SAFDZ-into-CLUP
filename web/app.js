@@ -27,7 +27,9 @@ async function fetchData(path, options, retries = 0, timeoutMs) {
     await wait(1500 * 2 ** attempt);
   }
   const detail = (await response.json().catch(() => null))?.detail;
-  throw new Error(typeof detail === 'string' ? detail : 'The GIS service is temporarily unavailable.');
+  const error = new Error(typeof detail === 'string' ? detail : 'The GIS service is temporarily unavailable.');
+  error.status = response.status;
+  throw error;
 }
 
 let processingReady;
@@ -361,7 +363,7 @@ function renderStats(result, id) {
   result.exports.forEach(ext => node('a', labels[ext], $('exports')).href = api + '/api/jobs/' + id + '/files/' + ext);
 }
 async function renderMap(result, id) {
-  if (!map || result.level === 'Nationwide') return;
+  if (!map || result.map_available === false || result.level === 'Nationwide') return;
   const paths = ['boundary.geojson', 'map.geojson'].map(file => '/api/jobs/' + id + '/files/' + file);
   const [boundary, classified] = await Promise.all(paths.map(path => fetchData(path, undefined, 2)));
   if (previewLayer) previewLayer.remove();
@@ -400,8 +402,20 @@ $('settings').onsubmit = async event => {
       output:$('settings').querySelector('input[name=output]:checked').value,
       crops:[...$('crops').querySelectorAll('input[value]:checked')].map(box => box.value)})});
     current = result.id; $('cancel').hidden = false;
+    let reconnecting = false;
     while (true) {
-      const state = await fetchData('/api/jobs/' + current, undefined, 3);
+      let state;
+      try {
+        state = await fetchData('/api/jobs/' + current, undefined, 3, 15_000);
+        reconnecting = false;
+      } catch (error) {
+        if (error.status === 404) throw new Error('This assessment expired or the GIS service restarted. Generate the output again.');
+        if (reconnecting || (error.status && ![502, 503, 504].includes(error.status))) throw error;
+        reconnecting = true;
+        $('status').textContent = 'Reconnecting to the GIS service…';
+        await waitForProcessing();
+        continue;
+      }
       $('status').textContent = state.stage + ' · ' + state.elapsed + 's';
       $('job').querySelector('progress').value = state.progress;
       if (state.status === 'complete') {

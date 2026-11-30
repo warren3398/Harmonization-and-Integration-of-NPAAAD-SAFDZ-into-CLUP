@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 from collections import OrderedDict, defaultdict
 from math import floor, isfinite, log10
 from pathlib import Path
@@ -297,6 +298,51 @@ def zone_tables(areas, crops):
                        'rows': rows, 'total': ['Total', *totals]})
     return tables
 
+class TableTileCoverage:
+    """Keep a bounded cache of crop coverage while preserving overlap order."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.directory.mkdir()
+        self.cache = OrderedDict()
+        self.coordinates = 0
+
+    def path(self, tile):
+        x, y = tile
+        return self.directory / f'{x}_{y}.wkb'
+
+    def get(self, tile):
+        if tile in self.cache:
+            self.cache.move_to_end(tile)
+            return self.cache[tile][0]
+        path = self.path(tile)
+        return sh.from_wkb(path.read_bytes()) if path.exists() else None
+
+    def __setitem__(self, tile, shape):
+        previous = self.cache.pop(tile, None)
+        if previous is not None:
+            self.coordinates -= previous[1]
+        size = sh.get_num_coordinates(shape)
+        while self.cache and (len(self.cache) >= 32 or self.coordinates + size > 200_000):
+            oldest, (geometry, points) = self.cache.popitem(last=False)
+            self.path(oldest).write_bytes(sh.to_wkb(geometry))
+            self.coordinates -= points
+        self.cache[tile] = shape, size
+        self.coordinates += size
+
+    def values(self):
+        yield from (shape for shape, _ in self.cache.values())
+        cached_paths = {self.path(tile) for tile in self.cache}
+        for path in self.directory.iterdir():
+            if path not in cached_paths:
+                yield sh.from_wkb(path.read_bytes())
+
+    def clear(self):
+        self.cache.clear()
+        self.coordinates = 0
+        shutil.rmtree(self.directory)
+
+
 def assessments(sources, row, mode, selected, out, progress, check, output=None, intermediate=False, focused=False, archive_bounds=None, selected_only=False):
     required = ('npaaad', 'safdz') if mode == 'combined' else (mode,)
     missing = [role.upper() for role in required if role not in row['zones']]
@@ -318,8 +364,8 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
     boundary = province.geometry.union_all()
     if boundary.is_empty:
         raise DataError('The selected boundary has no valid polygon.')
-    regional_table = archive_bounds is not None
-    if regional_table:
+    table_output = output == 'table'
+    if table_output:
         sh.prepare(boundary)
     zone_files = {}
     zone_indices = {}
@@ -390,11 +436,11 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
     stats = defaultdict(lambda: defaultdict(float))
     observed_crops = set()
     pending = []
-    occupied = {}
+    occupied = TableTileCoverage(out / 'table-coverage') if table_output else {}
     export_path = out / 'assessment.gpkg'
     feature_count = 0
     matrix_areas = {role: defaultdict(lambda: defaultdict(float)) for role in required} if output == 'table' else {}
-    store_geometry = not (focused and intermediate and output == 'table')
+    store_geometry = not table_output
     total = len(row['land'])
     bbox_cache = {}
     for index, meta in enumerate(sorted(row['land'], key=lambda m: m['Key'])):
@@ -414,10 +460,10 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
             bbox = projected_bounds(province, crs, bbox_cache)
             extent = tuple(extent) if extent is not None and all(isfinite(value) for value in extent) else None
             extents.append((crs, extent))
-            if archive_bounds is not None and extent is not None and not bounds_overlap(extent, bbox):
+            if table_output and extent is not None and not bounds_overlap(extent, bbox):
                 continue
             for raw, geom, attrs in source_rows(path, 'landuse', province, qa, check, schema=schema,
-                                               bbox=bbox, bound=boundary, prepared=regional_table,
+                                               bbox=bbox, bound=boundary, prepared=table_output,
                                                wanted=wanted if selected_only else None):
                 qa['land_polygons'] += 1
                 crop = crop_name(raw, aliases, land_use_code(attrs))
@@ -430,7 +476,7 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
                 if selected and crop not in allowed:
                     continue
                 for tile, cell in cells(geom):
-                    portion = geom if regional_table and cell.covers(geom) else geom_polygon(geom.intersection(cell))
+                    portion = geom if table_output and cell.covers(geom) else geom_polygon(geom.intersection(cell))
                     if not portion.area:
                         continue
                     previous = occupied.get(tile)
@@ -540,7 +586,8 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
     if matrix_areas:
         result['zone_tables'] = zone_tables(matrix_areas, stats)
     progress(95, 'Preparing selected output')
-    write_products(out, result, pyogrio.read_dataframe(export_path), province, output)
+    frame = pyogrio.read_dataframe(export_path) if store_geometry else None
+    write_products(out, result, frame, province, output)
     return result
 
 
@@ -642,8 +689,9 @@ def write_products(out, result, frame, province, output=None):
             diagnostics.append([label, round(area, 6)])
             diagnostics.cell(diagnostics.max_row, 1).data_type = 's'
         workbook.save(out / 'assessment.xlsx')
-        if output == 'table' and result['level'] == 'Nationwide':
+        if output == 'table':
             result['exports'] = ['xlsx', *csv_exports, 'qa.json']
+            result['map_available'] = False
             return
     if output == 'shp' or (output is None and len(frame)):
         with tempfile_directory(out) as directory:
@@ -771,7 +819,8 @@ def shutil_make_zip(output, folder):
 
 
 def regional_assessment(sources, rows, region, mode, selected, out, progress, check, output, focused=False, selected_only=False):
-    nationwide_table = region == 'Nationwide' and focused and output == 'table'
+    table_output = output == 'table'
+    needs_outline = not (focused and table_output)
     areas = []
     feature_count = 0
     stats = defaultdict(lambda: defaultdict(float))
@@ -797,7 +846,7 @@ def regional_assessment(sources, rows, region, mode, selected, out, progress, ch
             result = assessments(sources, row, mode, selected, folder, stage, check, output, intermediate=True, focused=focused,
                                  archive_bounds=archive_bounds, selected_only=selected_only)
             feature_count += result['features']
-            if result['features'] and not (focused and output == 'table'):
+            if result['features'] and not table_output:
                 frame = pyogrio.read_dataframe(folder / 'assessment.gpkg')
                 pyogrio.write_dataframe(frame, target, layer='assessment', append=target.exists(),
                                         geometry_type='MultiPolygon', promote_to_multi=True)
@@ -805,7 +854,7 @@ def regional_assessment(sources, rows, region, mode, selected, out, progress, ch
             for crop, values in crop_areas.items():
                 for code, area in values.items():
                     matrix_areas[role][crop][code] += area
-        if not nationwide_table:
+        if needs_outline:
             areas.append(sources.province(row['id']).to_crs(CRS_AREA).geometry.map(geom_polygon).union_all().simplify(80, preserve_topology=True))
         summaries.append({'province': row['name'], **result['qa']})
         for key, value in result['qa']['agricultural_zone_area_ha'].items():
@@ -826,17 +875,18 @@ def regional_assessment(sources, rows, region, mode, selected, out, progress, ch
 
     frame = outline = None
     bounds = []
-    if not nationwide_table:
+    if needs_outline:
         coverage = gpd.GeoDataFrame(geometry=[sh.union_all(areas)], crs=CRS_AREA)
         outline = gpd.GeoDataFrame(geometry=[sh.union_all([
             sources.province(row['id']).to_crs(CRS_AREA).geometry.map(geom_polygon).union_all().simplify(80, preserve_topology=True)
             for row in rows
         ])], crs=CRS_AREA) if missing else coverage
+        bounds = list(outline.to_crs('EPSG:4326').total_bounds)
+    if not table_output:
         frame = pyogrio.read_dataframe(target) if target.exists() else gpd.GeoDataFrame(
             {'crop_name': [], 'assessment': [], 'area_ha': []}, geometry=[], crs=CRS_AREA)
         if not target.exists():
             pyogrio.write_dataframe(frame, target, layer='assessment', geometry_type='MultiPolygon')
-        bounds = list(outline.to_crs('EPSG:4326').total_bounds)
     unmapped = defaultdict(float)
     for summary in summaries:
         for label, area in summary['unmapped_land_classes_ha'].items():

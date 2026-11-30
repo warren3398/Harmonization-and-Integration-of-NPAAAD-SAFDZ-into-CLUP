@@ -1,3 +1,5 @@
+import ctypes
+import gc
 import logging
 import shutil
 import tempfile
@@ -30,6 +32,14 @@ jobs = {}
 executor = ThreadPoolExecutor(max_workers=1)
 NATIONWIDE_CROP_OPTIONS = 'nationwide-crop-options'
 logger = logging.getLogger('pclam')
+trim_heap = getattr(ctypes.CDLL(None), 'malloc_trim', None)
+
+
+def release_processing_memory():
+    gc.collect()
+    if trim_heap is not None:
+        trim_heap(0)
+
 
 
 class AreaRequest(BaseModel):
@@ -166,6 +176,7 @@ def run(job, request, row):
         shutil.rmtree(job['folder'], ignore_errors=True)
         job['state'].update(status='failed', stage=str(exc) if isinstance(exc, DataError) else 'GIS processing failed. Check the source dataset or retry.')
     finally:
+        release_processing_memory()
         job['finished'] = time.monotonic()
 
 
@@ -241,6 +252,7 @@ def run_crop_options(job, rows):
         job['state'].update(status='failed', stage=message)
     finally:
         shutil.rmtree(job['folder'], ignore_errors=True)
+        release_processing_memory()
         job['finished'] = time.monotonic()
 
 
