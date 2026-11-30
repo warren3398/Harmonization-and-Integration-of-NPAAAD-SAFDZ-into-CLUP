@@ -13,22 +13,33 @@ function node(tag, text, parent) {
 }
 function option(select, value, title) { const o = node('option', title, select); o.value = value; }
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function fetchData(path, options, retries = 0) {
+async function fetchData(path, options, retries = 0, timeoutMs) {
   let response;
   for (let attempt = 0; ; attempt++) {
     try {
-      response = await fetch(api + path, options);
+      const request = timeoutMs ? {...options, signal: AbortSignal.timeout(timeoutMs)} : options;
+      response = await fetch(api + path, request);
+      if (response.ok) return await response.json();
       if (![502, 503, 504].includes(response.status) || attempt === retries) break;
     } catch (error) {
       if (attempt === retries) throw error;
     }
     await wait(1500 * 2 ** attempt);
   }
-  if (!response.ok) {
-    const detail = (await response.json().catch(() => ({}))).detail;
-    throw new Error(typeof detail === 'string' ? detail : 'The GIS service is temporarily unavailable.');
+  const detail = (await response.json().catch(() => null))?.detail;
+  throw new Error(typeof detail === 'string' ? detail : 'The GIS service is temporarily unavailable.');
+}
+
+let processingReady;
+function waitForProcessing() {
+  // Share the live catalog check while the processing service is starting.
+  // The bundled catalog is usable for selection before processing is ready.
+  if (!processingReady) {
+    processingReady = fetchData('/api/catalog', undefined, 2, 40_000)
+      .catch(() => { throw new Error('Could not connect to the GIS service. Try again in a moment.'); })
+      .finally(() => { processingReady = null; });
   }
-  return response.json();
+  return processingReady;
 }
 function updateAvailability() {
   const candidates = provinces.filter(p => ($('region').value === 'Nationwide' || p.region === $('region').value) &&
@@ -68,6 +79,8 @@ async function previewBoundary() {
   $('map-title').textContent = ['barangay','municipality','province','region'].map(key =>
     area[key] ? $(key).selectedOptions[0]?.textContent : null).filter(Boolean).join(' · ');
   try {
+    await waitForProcessing();
+    if (serial !== previewRequest || current) return;
     const query = new URLSearchParams(Object.entries(area).filter(([, id]) => id));
     const shape = await fetchData('/api/boundary?' + query, undefined, 3);
     if (serial !== previewRequest || current) return;
@@ -106,6 +119,8 @@ async function loadChildren(id, path) {
   const serial = ++areaRequest;
   if (!path) return;
   try {
+    await waitForProcessing();
+    if (serial !== areaRequest) return;
     const rows = await fetchData(path, undefined, 3);
     if (serial !== areaRequest) return;
     for (const row of rows) option($(id), row.id, row.name);
@@ -193,9 +208,12 @@ async function loadCropOptions() {
   const serial = ++cropRequest;
   loadingCropArea = key;
   $('crops').replaceChildren();
-  const message = node('p', 'Reading crop labels from the land-use data…', $('crops'));
+  const message = node('p', 'Connecting to the GIS service…', $('crops'));
   message.setAttribute('role', 'status');
   try {
+    await waitForProcessing();
+    if (serial !== cropRequest) return;
+    message.textContent = 'Reading crop labels from the land-use data…';
     const job = await fetchData('/api/crop-options', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: key
     });
@@ -232,7 +250,7 @@ async function init() {
   }
   try {
     const catalog = await Promise.any([
-      fetchData('/api/catalog', {signal: AbortSignal.timeout(12000)}),
+      waitForProcessing(),
       wait(700).then(async () => {
         const response = await fetch('./catalog.json');
         if (!response.ok) throw new Error('The saved GIS catalog is unavailable.');
@@ -345,7 +363,7 @@ function renderStats(result, id) {
 async function renderMap(result, id) {
   if (!map || result.level === 'Nationwide') return;
   const paths = ['boundary.geojson', 'map.geojson'].map(file => '/api/jobs/' + id + '/files/' + file);
-  const [boundary, classified] = await Promise.all(paths.map(path => fetchData(path)));
+  const [boundary, classified] = await Promise.all(paths.map(path => fetchData(path, undefined, 2)));
   if (previewLayer) previewLayer.remove();
   overlays.forEach(layer => layer.remove());
   overlays = [
@@ -372,9 +390,11 @@ $('settings').onsubmit = async event => {
   $('settings').classList.add('busy');
   $('settings').inert = true;
   $('job').hidden = false; $('cancel').hidden = true;
-  $('status').textContent = 'Starting assessment…';
+  $('status').textContent = 'Connecting to the GIS service…';
   $('job').querySelector('progress').value = 0;
   try {
+    await waitForProcessing();
+    $('status').textContent = 'Starting assessment…';
     const result = await fetchData('/api/jobs', {method:'POST', headers:{'Content-Type':'application/json'},
       body:JSON.stringify({...selection(), focused:true, mode:$('mode').value,
       output:$('settings').querySelector('input[name=output]:checked').value,
@@ -386,7 +406,11 @@ $('settings').onsubmit = async event => {
       $('job').querySelector('progress').value = state.progress;
       if (state.status === 'complete') {
         renderStats(state.result, current);
-        await renderMap(state.result, current);
+        try {
+          await renderMap(state.result, current);
+        } catch {
+          $('status').textContent = 'Assessment ready. The map preview could not be loaded.';
+        }
         break;
       }
       if (['failed','cancelled'].includes(state.status)) break;
