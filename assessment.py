@@ -181,7 +181,7 @@ def source_rows(path, role, province, qa, check, wanted=None, *, schema=None,
     clip_bounds = (xmin - margin, ymin - margin, xmax + margin, ymax + margin)
     extra = [f for f in info['fields'] if f != field and f.upper() in {'MUN_NAME', 'ORIG_FID', 'LU_CODE', 'LANDUSE_CODE'}]
     batch_size = 24 if role == 'landuse' else 2
-    index_features = prepared and role == 'landuse' and info['driver'] == 'GPKG' and 100 <= info['features'] <= 100_000
+    index_features = prepared and info['driver'] == 'GPKG' and 100 <= info['features'] <= 250_000
     def filter_records(frame):
         return [wanted(str(record[field] or '').strip(), land_use_code({name: record[name] for name in extra}))
                 for record in frame[[field, *extra]].to_dict('records')]
@@ -260,8 +260,11 @@ def local_zone_rows(index, clip):
 def zone_partitions(shape, codes):
     remaining = shape
     for label, coverage in codes.items():
-        if coverage.is_empty or not remaining.intersects(coverage):
+        if coverage.is_empty or not coverage.intersects(remaining):
             continue
+        if coverage.covers(remaining):
+            yield label, remaining
+            return
         portion = geom_polygon(remaining.intersection(coverage))
         if not portion.is_empty:
             yield label, portion
@@ -297,6 +300,27 @@ def zone_tables(areas, crops):
         tables.append({'zone': role, 'columns': columns, 'labels': labels,
                        'rows': rows, 'total': ['Total', *totals]})
     return tables
+
+def restore_tile_masks(path):
+    with path.open('rb') as file:
+        labels = json.loads(file.readline())
+        shapes = sh.from_wkb(file.read()).geoms
+    masks = defaultdict(dict)
+    for (role, code), geometry in zip(labels, shapes):
+        masks[role][code] = geometry
+    return masks
+
+
+def save_tile_masks(path, masks):
+    labels, shapes = [], []
+    for role, zones in masks.items():
+        for code, geometry in zones.items():
+            labels.append((role, code))
+            shapes.append(geometry)
+    with path.open('wb') as file:
+        file.write(json.dumps(labels).encode() + b'\n')
+        file.write(sh.to_wkb(sh.GeometryCollection(shapes)))
+
 
 class TableTileCoverage:
     """Keep a bounded cache of crop coverage while preserving overlap order."""
@@ -396,12 +420,39 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
 
     mask_cache = OrderedDict()
     mask_coordinates = 0
+    mask_directory = out / 'table-zone-masks' if table_output else None
+    if mask_directory is not None:
+        mask_directory.mkdir()
+
+    def tile_mask_path(tile):
+        x, y = tile
+        return mask_directory / f'{x}_{y}.wkb'
+
+    def cache_masks(tile, masks):
+        nonlocal mask_coordinates
+        for codes in masks.values():
+            for geometry in codes.values():
+                sh.prepare(geometry)
+        weight = sum(sh.get_num_coordinates(shape) for codes in masks.values() for shape in codes.values())
+        while mask_cache and (len(mask_cache) >= 64 or mask_coordinates + weight > 200_000):
+            previous_tile, (previous_masks, discarded) = mask_cache.popitem(last=False)
+            if mask_directory is not None:
+                path = tile_mask_path(previous_tile)
+                if not path.exists():
+                    save_tile_masks(path, previous_masks)
+            mask_coordinates -= discarded
+        mask_cache[tile] = masks, weight
+        mask_coordinates += weight
+        return masks
 
     def tile_masks(tile, cell):
-        nonlocal mask_coordinates
         if tile in mask_cache:
             mask_cache.move_to_end(tile)
             return mask_cache[tile][0]
+        if mask_directory is not None:
+            saved = tile_mask_path(tile)
+            if saved.exists():
+                return cache_masks(tile, restore_tile_masks(saved))
         local = geom_polygon(boundary.intersection(cell))
         if local.is_empty:
             return {}
@@ -416,7 +467,7 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
                 if role not in zone_schemas:
                     zone_schemas[role] = source_schema(path, role)
                 records = source_rows(path, role, tile_province, tile_qa, check, schema=zone_schemas[role],
-                                      bound=local)
+                                      bound=local, prepared=table_output)
             masks[role], ag = zone_masks(records, role, tile_qa, check, measure=not focused)
             if ag is not None:
                 areas[role] = ag.area
@@ -425,13 +476,7 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
             qa['repaired_geometries'] += tile_qa['repaired_geometries']
             for role, area in tile_qa['source_overlap_ha'].items():
                 qa['source_overlap_ha'][role] = qa['source_overlap_ha'].get(role, 0) + area
-        weight = sum(sh.get_num_coordinates(shape) for codes in masks.values() for shape in codes.values())
-        while mask_cache and (len(mask_cache) >= 64 or mask_coordinates + weight > 200_000):
-            _, (_, discarded) = mask_cache.popitem(last=False)
-            mask_coordinates -= discarded
-        mask_cache[tile] = masks, weight
-        mask_coordinates += weight
-        return masks
+        return cache_masks(tile, masks)
 
     stats = defaultdict(lambda: defaultdict(float))
     observed_crops = set()
@@ -490,9 +535,10 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
                     s = stats[crop]
                     for role, crop_areas in matrix_areas.items():
                         for code, coverage in masks.get(role, {}).items():
-                            if not code or coverage.is_empty or not remaining.intersects(coverage):
+                            if not code or coverage.is_empty or not coverage.intersects(remaining):
                                 continue
-                            hectares = remaining.intersection(coverage).area / 10000
+                            intersection_area = remaining.area if coverage.covers(remaining) else remaining.intersection(coverage).area
+                            hectares = intersection_area / 10000
                             if hectares:
                                 column = code if code in ZONE_COLUMNS[role] else 'Others'
                                 crop_areas[crop][column] += hectares
@@ -561,6 +607,8 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
                 mask_coordinates = 0
         qa['agricultural_zone_area_ha'] = {role: sum(v.get(role, 0) for v in measured.values()) / 10000
                                           for role in required}
+    if mask_directory is not None:
+        shutil.rmtree(mask_directory)
     qa['area_reconciliation_ha'] = abs(sum(s['Total mapped'] for s in stats.values()) -
                                       occupied_area)
     for totals in stats.values():

@@ -206,7 +206,10 @@ def start(request: Request):
         if not any(item['land'] and required.issubset(item['zones']) for item in rows):
             raise HTTPException(422, 'Required GIS layers are missing for this region.')
         row = {'id': request.region, 'name': request.region, 'level': 'Nationwide' if nationwide else 'Region', 'rows': rows}
-    key = ('nationwide-table', request.mode, tuple(sorted(set(request.crops))), request.dashboard) if row.get('level') == 'Nationwide' else None
+    key = None
+    if request.output == 'table':
+        area = (row['id'], request.municipality, request.barangay)
+        key = ('assessment-table', area, request.mode, tuple(sorted(set(request.crops))), request.focused, request.dashboard)
     return submit_job(run, request, row, key=key, reuse_pending=False)
 
 
