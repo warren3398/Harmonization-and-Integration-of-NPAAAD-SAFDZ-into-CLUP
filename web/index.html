@@ -37,7 +37,8 @@
 <label><input type="radio" name="output" value="table"><span>Table</span></label>
 </fieldset>
 <p id="availability" role="status"></p>
-<button id="run" type="submit" disabled>Generate output <span aria-hidden="true">→</span></button>
+<button id="show-area-totals" type="button" hidden>View crop totals <span aria-hidden="true">→</span></button>
+<button id="run" type="submit" disabled><span id="run-label">Generate output</span><span aria-hidden="true">→</span></button>
 </form>
 <div id="job" hidden><progress max="100" value="0"></progress><p id="status" role="status"></p><button type="button" id="cancel">Cancel assessment</button></div>
 </aside>
@@ -46,6 +47,14 @@
 <div id="map" aria-label="Satellite map of the Philippines"></div><div id="legend" aria-label="Map legend"></div>
 </section>
 </div>
+<section id="area-totals" class="panel results" aria-labelledby="area-totals-title" hidden>
+<div class="panel-head"><div><h2 id="area-totals-title">Crop totals</h2><p id="area-totals-note" role="status"></p></div></div>
+<div id="area-totals-data" hidden>
+<div class="area-totals-filter"><label for="area-totals-crop">Crop</label><select id="area-totals-crop"></select></div>
+<div class="matrix"><table><thead><tr><th scope="col">Crop</th><th id="area-totals-heading" scope="col">Area (ha)</th></tr></thead><tbody id="area-totals-rows"></tbody></table></div>
+<div class="downloads"><button id="area-totals-download" type="button">Download CSV</button> <a href="/api/nationwide-totals.xlsx">Source Excel workbook</a></div>
+</div>
+</section>
 <section id="results" class="panel results" hidden>
 <div class="panel-head"><div><h2>Crop area statistics</h2><p id="result-note"></p></div></div>
 <div id="cards"></div><div id="chart" aria-label="Top mapped crops by hectares"></div>

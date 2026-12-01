@@ -47,6 +47,11 @@ footer{padding-top:18px;text-align:center;border-top:1px solid #dce7ea}
 
 .workspace.table-only,.table-only .output{grid-template-columns:minmax(0,1fr)}
 
+#show-area-totals{display:flex;justify-content:space-between;background:var(--green);color:white;font-weight:700;border-color:var(--green);margin-top:14px}
+#show-area-totals:not([hidden]) + #run{background:#f7faf7;color:var(--green);border-color:#cadbd0;margin-top:8px}
+.area-totals-filter{padding:0 20px 14px;max-width:360px}
+#area-totals-download{width:auto;font-size:.84rem;padding:5px 10px}
+
 .hero .nationwide-link{display:inline-flex;gap:12px;align-items:center;padding:10px 14px;margin-top:15px;border-radius:8px;background:#e5f2e9;color:#163f32;font-weight:750;text-decoration:none}
 .hero .nationwide-link:hover{background:#fff}
 .national-dashboard{max-width:980px;margin:0 auto;padding:30px 20px 44px}

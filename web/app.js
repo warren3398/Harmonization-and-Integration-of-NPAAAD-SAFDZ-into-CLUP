@@ -2,6 +2,8 @@ const $ = id => document.getElementById(id);
 const api = window.PCLAM_API || '';
 let provinces = [], current = null, map, overlays = [];
 const modes = {combined: ['npaaad', 'safdz'], npaaad: ['npaaad'], safdz: ['safdz']};
+const workbookModes = ['npaaad', 'safdz', 'combined'];
+const workbookLabels = ['NPAAAD', 'SAFDZ', 'Both'];
 const labels = {csv:'CSV table', 'npaaad.csv':'NPAAAD CSV', 'safdz.csv':'SAFDZ CSV',xlsx:'Excel matrix',pdf:'PDF assessment report',gpkg:'GeoPackage',
   'shp.zip':'Shapefile ZIP',geojson:'GeoJSON','qa.json':'QA/QC JSON','map.png':'Map PNG','map.pdf':'Map PDF','map.jpg':'Download JPEG map'};
 const number = new Intl.NumberFormat('en-PH', {maximumFractionDigits: 2});
@@ -51,6 +53,15 @@ function updateAvailability() {
     ? 'Required source layers are unavailable for this selection.'
     : eligible.length < candidates.length ? 'Partial coverage. ' + eligible.length + ' of ' + candidates.length + ' areas have the required layers.' : '';
   $('run').disabled = eligible.length === 0 || Boolean(current);
+  const area = selection();
+  const canShowTotals = area.region && area.region !== 'Nationwide' && !area.municipality &&
+    $('settings').querySelector('input[name=output]:checked').value === 'table';
+  $('show-area-totals').hidden = !canShowTotals;
+  $('show-area-totals').disabled = Boolean(current);
+  $('run-label').textContent = canShowTotals ? 'Generate detailed table' : 'Generate output';
+  if (!canShowTotals || areaTotalsSelection !== summarySelection(area)) {
+    $('area-totals').hidden = true;
+  }
 }
 
 function resetArea(id, text) {
@@ -62,6 +73,88 @@ function resetArea(id, text) {
 function selection() {
   return Object.fromEntries(['region','province','municipality','barangay'].map(key => [key, $(key).value || null]));
 }
+
+let areaTotalsSelection, areaTotalsRequest, summarySerial = 0;
+const summarySelection = area => JSON.stringify([area.region, area.province]);
+
+async function showAreaTotals(scroll = false) {
+  const area = selection();
+  const areaKey = summarySelection(area);
+  const mode = workbookModes.indexOf($('mode').value);
+  const title = area.province ? $('province').selectedOptions[0].textContent : area.region;
+  const panel = $('area-totals');
+  const filter = $('area-totals-crop');
+  const chosenCrop = areaKey === areaTotalsSelection ? filter.value : '';
+  const serial = ++summarySerial;
+  areaTotalsSelection = areaKey;
+  panel.hidden = false;
+  $('results').hidden = true;
+  $('area-totals-title').textContent = title + ' crop totals';
+  $('area-totals-note').textContent = 'Loading saved crop totals…';
+  $('area-totals-data').hidden = true;
+  if (scroll) panel.scrollIntoView?.({block:'nearest'});
+
+  try {
+    if (!areaTotalsRequest) {
+      areaTotalsRequest = fetchData('/api/area-crop-totals', undefined, 1, 15_000).catch(error => {
+        areaTotalsRequest = null;
+        throw error;
+      });
+    }
+    const workbook = await areaTotalsRequest;
+    if (serial !== summarySerial || panel.hidden) return;
+    const areas = provinces.filter(p => p.region === area.region && (!area.province || p.id === area.province));
+    const covered = areas.filter(p => workbook.areas[p.id]?.coverage[mode]);
+    if (!covered.length) {
+      $('area-totals-note').textContent = 'The source workbook has no coverage for this area and assessment type.';
+      return;
+    }
+    const totals = new Map();
+    for (const place of covered) {
+      for (const [crop, values] of Object.entries(workbook.areas[place.id].crops)) {
+        totals.set(crop, (totals.get(crop) ?? 0) + values[mode]);
+      }
+    }
+    const crops = [...totals.keys()].sort((a, b) => a.localeCompare(b, 'en-PH'));
+    filter.replaceChildren();
+    option(filter, '', 'All crops in the source workbook');
+    crops.forEach(crop => option(filter, crop, crop));
+    filter.value = totals.has(chosenCrop) ? chosenCrop : '';
+    const column = workbookLabels[mode] + ' (ha)';
+    $('area-totals-heading').textContent = column;
+    let note = workbook.source + ' · ' + covered.length + ' of ' + areas.length + ' areas covered.';
+    if (covered.length < areas.length) {
+      note += ' Missing coverage for ' + areas.filter(p => !covered.includes(p)).map(p => p.name).join(', ') + '.';
+    }
+    if (mode === 2) note += ' Both counts land in either zone once.';
+    note += ' Rice includes its subtypes, so some crop rows overlap.';
+    $('area-totals-note').textContent = note;
+    const visibleRows = () => (filter.value ? [filter.value] : crops).map(crop => [crop, totals.get(crop)]);
+    filter.onchange = () => {
+      const body = $('area-totals-rows');
+      body.replaceChildren();
+      visibleRows().forEach(row => renderZoneRow(body, row));
+    };
+    $('area-totals-download').onclick = () => {
+      const csvCell = value => typeof value === 'number' ? value.toFixed(8) : '"' + value.replaceAll('"', '""') + '"';
+      const csv = [['Crop', column], ...visibleRows()].map(row => row.map(csvCell).join(',')).join('\r\n');
+      const href = URL.createObjectURL(new Blob(['\ufeff', csv], {type:'text/csv;charset=utf-8'}));
+      const link = node('a', undefined, panel);
+      link.href = href;
+      link.download = 'pclam-' + title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/-$/, '') + '-crop-totals.csv';
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 1000);
+    };
+    filter.onchange();
+    $('area-totals-data').hidden = false;
+  } catch (error) {
+    if (serial === summarySerial && !panel.hidden) $('area-totals-note').textContent = error.message;
+  }
+}
+
+$('show-area-totals').onclick = () => showAreaTotals(true);
+$('settings').querySelectorAll('input[name=output]').forEach(format => format.onchange = updateAvailability);
 
 let areaRequest = 0;
 let previewRequest = 0;
@@ -152,9 +245,13 @@ $('municipality').onchange = () => {
 };
 $('barangay').onchange = () => {
   resetCropOptions();
+  updateAvailability();
   previewBoundary();
 };
-$('mode').onchange = updateAvailability;
+$('mode').onchange = () => {
+  updateAvailability();
+  if (!$('area-totals').hidden) showAreaTotals();
+};
 let cropRequest = 0;
 let loadedCropArea = null;
 let loadingCropArea = null;
@@ -388,6 +485,7 @@ async function renderMap(result, id) {
 $('settings').onsubmit = async event => {
   event.preventDefault();
   if (current) return;
+  $('area-totals').hidden = true;
   current = 'starting'; updateAvailability();
   $('settings').classList.add('busy');
   $('settings').inert = true;
