@@ -19,7 +19,7 @@ import os
 
 from assessment import CROPS, EXPORTS, assessments, regional_assessment, landuse_crop_options
 from sources import DataError, Sources
-from workbook_totals import WORKBOOK_PATH, read_totals
+from workbook_totals import WORKBOOK_PATH, read_area_totals, read_totals
 
 app = FastAPI(title='Provincial Crop-Based Land Use Assessment Map')
 if os.getenv('PCLAM_WEB_ORIGIN'):
@@ -353,6 +353,16 @@ def nationwide_workbook():
         raise HTTPException(404, 'The Nationwide workbook is not yet available.')
     return FileResponse(WORKBOOK_PATH, filename='PCLAM-Nationwide-Crop-Totals.xlsx',
                         media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
+@app.get('/api/area-crop-totals')
+def area_crop_totals():
+    try:
+        data = read_area_totals(WORKBOOK_PATH, WORKBOOK_PATH.stat().st_mtime_ns)
+    except (FileNotFoundError, KeyError, ValueError, StopIteration) as exc:
+        logger.exception('Area crop totals could not be read')
+        raise HTTPException(503, 'The saved area totals are unavailable.') from exc
+    return JSONResponse(data, headers={'Cache-Control': 'public, max-age=300'})
 
 
 app.mount('/', StaticFiles(directory=Path(__file__).with_name('web'), html=True), name='web')

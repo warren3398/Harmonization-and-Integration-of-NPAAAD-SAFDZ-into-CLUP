@@ -130,7 +130,33 @@ def source_schema(path, role):
     return layer, info, field
 
 
-def source_batches(path, layer, columns, bbox, batch_size, check, *, index_features=False, filter_records=None):
+def gpkg_geometry_batches(path, layer, id_column, geometry_column, ids, check):
+    def quoted(name):
+        return '"' + name.replace('"', '""') + '"'
+
+    id_field, geometry_field = quoted(id_column), quoted(geometry_column)
+    statement = f'SELECT {id_field}, length({geometry_field}) FROM {quoted(layer)} WHERE {id_field} IN '
+    max_bytes = 4 * 1024 * 1024
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
+        for start in range(0, len(ids), 96):
+            check()
+            candidates = [int(fid) for fid in ids[start:start + 96]]
+            placeholders = '(' + ','.join('?' for _ in candidates) + ')'
+            sizes = dict(connection.execute(statement + placeholders, candidates))
+            group, size = [], 0
+            for fid in candidates:
+                cost = sizes.get(fid) or 0
+                if group and size + cost > max_bytes:
+                    yield group
+                    group, size = [], 0
+                group.append(fid)
+                size += cost
+            if group:
+                yield group
+
+
+def source_batches(path, layer, columns, bbox, batch_size, check, *, index_features=False, filter_records=None,
+                   geometry_columns=None):
     if index_features:
         # Locate all matches once without allocating geometry in Python. Keep
         # GDAL's match order because the first crop polygon claims overlaps.
@@ -140,10 +166,12 @@ def source_batches(path, layer, columns, bbox, batch_size, check, *, index_featu
         if filter_records:
             candidates = candidates[filter_records(candidates)]
         ids = candidates.index.to_numpy()
-        for start in range(0, len(ids), batch_size):
+        groups = (gpkg_geometry_batches(path, layer, *geometry_columns, ids, check) if geometry_columns else
+                  (ids[start:start + batch_size] for start in range(0, len(ids), batch_size)))
+        for group in groups:
             check()
             yield pyogrio.read_dataframe(path, layer=layer, columns=columns, force_2d=True,
-                                         fids=ids[start:start + batch_size])
+                                         fids=group)
         return
     offset = 0
     while True:
@@ -169,7 +197,7 @@ def bounds_overlap(left, right):
 
 
 def source_rows(path, role, province, qa, check, wanted=None, *, schema=None,
-                bbox=None, bound=None, prepared=False):
+                bbox=None, bound=None, prepared=False, batch_geometries=False):
     layer, info, field = schema if schema is not None else source_schema(path, role)
     if bbox is None:
         bbox = tuple(province.to_crs(info['crs']).total_bounds)
@@ -184,13 +212,15 @@ def source_rows(path, role, province, qa, check, wanted=None, *, schema=None,
     extra = [f for f in info['fields'] if f != field and f.upper() in {'MUN_NAME', 'ORIG_FID', 'LU_CODE', 'LANDUSE_CODE'}]
     batch_size = 24 if role == 'landuse' else 2
     index_features = prepared and info['driver'] == 'GPKG' and 100 <= info['features'] <= 250_000
+    geometry_columns = (info['fid_column'], info['geometry_name']) if batch_geometries else None
     def filter_records(frame):
         return [wanted(str(record[field] or '').strip(), land_use_code({name: record[name] for name in extra}))
                 for record in frame[[field, *extra]].to_dict('records')]
 
     for batch in source_batches(path, layer, [field, *extra], bbox, batch_size, check,
                                 index_features=index_features,
-                                filter_records=filter_records if wanted is not None else None):
+                                filter_records=filter_records if wanted is not None else None,
+                                geometry_columns=geometry_columns if geometry_columns and all(geometry_columns) else None):
         if wanted is not None and not index_features:
             batch = batch[filter_records(batch)]
             if batch.empty:
@@ -205,6 +235,11 @@ def source_rows(path, role, province, qa, check, wanted=None, *, schema=None,
             geom = record.pop('geometry')
             if geom is not None and not geom.is_valid:
                 qa['repaired_geometries'] += 1
+                if batch_geometries and sh.get_num_coordinates(geom) > 100_000:
+                    # A province-wide topology repair can exhaust memory. The
+                    # index keeps this feature for repair within each tile.
+                    yield str(record.pop(field) or '').strip(), geom, {'repair_in_tile': True}
+                    continue
             geom = geom_polygon(geom)
             if geom.is_empty or not geom.intersects(bound):
                 continue
@@ -215,10 +250,19 @@ def source_rows(path, role, province, qa, check, wanted=None, *, schema=None,
                 yield raw, geom, record
 
 
-def zone_masks(records, role, qa, check, measure=True):
+def zone_masks(records, role, qa, check, measure=True, check_coverage=False):
     raw_groups = defaultdict(list)
     for raw, geom, _ in records:
         raw_groups[raw.upper()].append(geom)
+    allowed = NP if role == 'npaaad' else SA
+    if check_coverage and raw_groups:
+        check()
+        shapes = [shape for group in raw_groups.values() for shape in group]
+        if sh.coverage_is_valid(shapes):
+            codes = {label: sh.coverage_union_all(group) for label, group in sorted(raw_groups.items())}
+            qa['source_overlap_ha'][role] = 0.
+            agricultural = [shape for label, group in raw_groups.items() if label in allowed for shape in group]
+            return codes, sh.coverage_union_all(agricultural) if measure else None
     # Stop an internal source overlap from being counted twice. Conflicting
     # codes are unknown until the data owner reconciles the source.
     assigned = Polygon()
@@ -233,7 +277,6 @@ def zone_masks(records, role, qa, check, measure=True):
     qa['source_overlap_ha'][role] = conflicts.area / 10000
     if conflicts.area:
         codes = {label: geom_polygon(geom.difference(conflicts)) for label, geom in codes.items()}
-    allowed = NP if role == 'npaaad' else SA
     agricultural = sh.union_all([geom for code, geom in codes.items() if code in allowed]) if measure else None
     return codes, agricultural
 
@@ -330,27 +373,32 @@ class TableZoneIndex:
     def __init__(self, database, source, role, province, boundary, qa, check):
         self.database = database
         with closing(sqlite3.connect(database)) as connection, connection:
-            connection.execute('CREATE TABLE shapes (id INTEGER PRIMARY KEY, code TEXT, geometry BLOB)')
+            connection.execute('CREATE TABLE shapes (id INTEGER PRIMARY KEY, code TEXT, geometry BLOB, repair INTEGER)')
             connection.execute('CREATE VIRTUAL TABLE extent USING rtree(id, xmin, xmax, ymin, ymax)')
-            rows = source_rows(source, role, province, qa, check, bound=boundary, prepared=True)
-            for code, geometry, _ in rows:
-                for part in sh.get_parts(geometry):
+            rows = source_rows(source, role, province, qa, check, bound=boundary, prepared=True, batch_geometries=True)
+            for code, geometry, attributes in rows:
+                repair = attributes.get('repair_in_tile', False)
+                for part in (geometry,) if repair else sh.get_parts(geometry):
                     xmin, ymin, xmax, ymax = part.bounds
-                    cursor = connection.execute('INSERT INTO shapes(code, geometry) VALUES (?, ?)',
-                                                (code, sh.to_wkb(part)))
+                    cursor = connection.execute('INSERT INTO shapes(code, geometry, repair) VALUES (?, ?, ?)',
+                                                (code, sh.to_wkb(part), repair))
                     connection.execute('INSERT INTO extent VALUES (?, ?, ?, ?, ?)',
                                        (cursor.lastrowid, xmin, xmax, ymin, ymax))
 
     def clip(self, boundary):
         xmin, ymin, xmax, ymax = boundary.bounds
+        margin = max(xmax - xmin, ymax - ymin) * .25
         sh.prepare(boundary)
         with closing(sqlite3.connect(self.database)) as connection:
             rows = connection.execute(
-                'SELECT code, geometry FROM extent JOIN shapes USING (id) '
+                'SELECT code, geometry, repair FROM extent JOIN shapes USING (id) '
                 'WHERE extent.xmin <= ? AND extent.xmax >= ? AND extent.ymin <= ? AND extent.ymax >= ? '
                 'ORDER BY id', (xmax, xmin, ymax, ymin))
-            for code, data in rows:
+            for code, data, repair in rows:
                 geometry = sh.from_wkb(data)
+                if repair:
+                    geometry = geom_polygon(sh.clip_by_rect(geometry, xmin - margin, ymin - margin,
+                                                           xmax + margin, ymax + margin))
                 if not boundary.intersects(geometry):
                     continue
                 piece = geometry if boundary.covers(geometry) else geom_polygon(geometry.intersection(boundary))
@@ -546,7 +594,7 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
                     zone_schemas[role] = source_schema(path, role)
                 records = source_rows(path, role, tile_province, tile_qa, check, schema=zone_schemas[role],
                                       bound=local, prepared=table_output)
-            masks[role], ag = zone_masks(records, role, tile_qa, check, measure=not focused)
+            masks[role], ag = zone_masks(records, role, tile_qa, check, measure=not focused, check_coverage=table_output)
             if ag is not None:
                 areas[role] = ag.area
         if tile not in measured:
@@ -564,11 +612,14 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
     feature_count = 0
     matrix_areas = {role: defaultdict(lambda: defaultdict(float)) for role in required} if output == 'table' else {}
     store_geometry = not table_output
-    def tally(tile, cell, crop, remaining, raw=None, attrs=None):
+    def tally(tile, cell, crop, remaining, raw=None, attrs=None, shared=None):
         nonlocal feature_count
         masks = tile_masks(tile, cell)
         s = stats[crop]
+        protected = {}
         for role, crop_areas in matrix_areas.items():
+            agricultural = NP if role == 'npaaad' else SA
+            covered = 0.
             for code, coverage in masks.get(role, {}).items():
                 if not code or coverage.is_empty or not coverage.intersects(remaining):
                     continue
@@ -577,6 +628,33 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
                 if hectares:
                     column = code if code in ZONE_COLUMNS[role] else 'Others'
                     crop_areas[crop][column] += hectares
+                    if code in agricultural:
+                        covered += hectares
+            protected[role] = covered
+        if table_output and focused:
+            # Reuse the matrix intersections for the agricultural statistics.
+            # Only the shared NPAAAD/SAFDZ area requires another intersection.
+            s['Total mapped'] += remaining.area / 10000
+            for role, covered in protected.items():
+                if covered:
+                    s[f'Agricultural {role.upper()}'] += covered
+            if mode == 'combined':
+                np_area, sa_area = protected['npaaad'], protected['safdz']
+                both = 0.
+                if np_area and sa_area and shared.intersects(remaining):
+                    area = (remaining.area if shared.covers(remaining) else remaining.intersection(shared).area) / 10000
+                    both = min(np_area, sa_area, area)
+                categories = {'Both': both, 'NPAAAD only': np_area - both, 'SAFDZ only': sa_area - both}
+            else:
+                categories = {f'Within {mode.upper()}': protected[mode]}
+            for category, area in categories.items():
+                if area > 0:
+                    s['Within selected zone(s)'] += area
+                    s[category] += area
+                    feature_count += 1
+                    if area < .0001:
+                        qa['slivers_under_1m2'] += 1
+            return
         np_zones = masks.get('npaaad', {})
         sa_zones = masks.get('safdz', {})
         if focused:
@@ -683,13 +761,21 @@ def assessments(sources, row, mode, selected, out, progress, check, output=None,
             check()
             x, y = tile
             cell = box(x * cell_size, y * cell_size, (x + 1) * cell_size, (y + 1) * cell_size)
+            shared = None
+            if focused and mode == 'combined':
+                masks = tile_masks(tile, cell)
+                np_mask = sh.union_all([shape for code, shape in masks.get('npaaad', {}).items() if code in NP])
+                sa_mask = sh.union_all([shape for code, shape in masks.get('safdz', {}).items() if code in SA])
+                shared = np_mask.intersection(sa_mask)
+                sh.prepare(shared)
             by_crop = defaultdict(list)
             for crop, shape in pieces:
                 by_crop[crop].append(shape)
                 occupied_area += shape.area / 10000
             for crop, shapes in by_crop.items():
-                tally(tile, cell, crop, sh.union_all(shapes) if len(shapes) > 1 else shapes[0])
-        qa['table_geometry_counts'] = 'Counts describe grouped crop pieces by tile and zone.'
+                tally(tile, cell, crop, sh.union_all(shapes) if len(shapes) > 1 else shapes[0], shared=shared)
+        qa['table_geometry_counts'] = ('Counts describe positive crop and assessment categories by tile.' if focused else
+                                       'Counts describe grouped crop pieces by tile and zone.')
     else:
         occupied_area = sum(g.area for g in occupied.values()) / 10000
     flush(pending, export_path)
@@ -1063,7 +1149,7 @@ def regional_assessment(sources, rows, region, mode, selected, out, progress, ch
           'slivers_under_1m2': sum(i['slivers_under_1m2'] for i in summaries),
           'area_reconciliation_ha': sum(i['area_reconciliation_ha'] for i in summaries)}
     if table_output:
-        qa['table_geometry_counts'] = 'Counts describe grouped crop pieces by tile and zone.'
+        qa['table_geometry_counts'] = summaries[0]['table_geometry_counts']
     if selected_only:
         qa['selected_crop_only'] = True
     result = {'province': region, 'region': region, 'area': region, 'level': 'Nationwide' if region == 'Nationwide' else 'Region',
