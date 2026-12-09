@@ -1,6 +1,10 @@
 import os, io, zipfile, tempfile, shutil, json, threading, time, uuid, traceback
 from pathlib import Path
-from flask import Flask, render_template, request, send_file, jsonify, session, redirect, url_for
+from datetime import datetime, timezone
+import hmac
+import re
+import secrets
+from flask import Flask, abort, render_template, request, send_file, jsonify, session, redirect, url_for
 import pandas as pd
 import geopandas as gpd
 from shapely.geometry import Polygon, MultiPolygon, GeometryCollection
@@ -28,6 +32,31 @@ DEFAULT_PASSWORD_HASH = 'pbkdf2:sha256:600000$alrms-v27-local$52d29729841c4eb549
 LOGIN_PASSWORD_HASH = os.environ.get('ALRMS_PASSWORD_HASH', DEFAULT_PASSWORD_HASH)
 if os.environ.get('RENDER') and not os.environ.get('ALRMS_PASSWORD_HASH'):
     raise RuntimeError('Set ALRMS_PASSWORD_HASH in Render')
+
+ADMIN_USERNAME = os.environ.get('ALRMS_ADMIN_USERNAME', '').strip()
+ADMIN_PASSWORD_HASH = os.environ.get('ALRMS_ADMIN_PASSWORD_HASH', '')
+TEMP_USERNAME_PATTERN = re.compile(r'temp-([0-9]{1,12})-[0-9a-f]{24}')
+MAX_TEMP_ACCESS_DAYS = 3650
+
+
+def temporary_password(username):
+    key = app.secret_key
+    if isinstance(key, str):
+        key = key.encode('utf-8')
+    return hmac.digest(key, b'alrms-temporary-password:v1:' + username.encode('ascii'), 'sha256').hex()[:32]
+
+
+def is_admin():
+    return bool(ADMIN_USERNAME and session.get('logged_in')
+                and session.get('admin') and session.get('username') == ADMIN_USERNAME)
+
+
+@app.before_request
+def clear_expired_temporary_session():
+    expires_at = session.get('temporary_expires_at')
+    if expires_at is not None and time.time() >= expires_at:
+        session.clear()
+
 
 def login_required(fn):
     @wraps(fn)
@@ -435,7 +464,7 @@ def login():
     # Return users to the requested module after authentication.
     # Allow only known local destinations to prevent open redirects.
     destination = request.values.get('next', '')
-    if destination not in ('/', '/eo79', '/harmonizer'):
+    if destination not in ('/', '/eo79', '/harmonizer', '/admin/temporary-access'):
         destination = url_for('index')
     if session.get('logged_in'):
         return redirect(destination)
@@ -443,11 +472,55 @@ def login():
     if request.method == 'POST':
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
-        if username == LOGIN_USERNAME and check_password_hash(LOGIN_PASSWORD_HASH, password):
-            session.clear(); session['logged_in'] = True; session['username'] = username
+        admin_login = bool(ADMIN_USERNAME and ADMIN_PASSWORD_HASH and username == ADMIN_USERNAME
+                           and check_password_hash(ADMIN_PASSWORD_HASH, password))
+        if admin_login or (username == LOGIN_USERNAME and check_password_hash(LOGIN_PASSWORD_HASH, password)):
+            session.clear()
+            session.update(logged_in=True, username=username, admin=admin_login)
             return redirect(destination)
+
+        temporary = TEMP_USERNAME_PATTERN.fullmatch(username)
+        if ADMIN_USERNAME and temporary:
+            expires_at = int(temporary.group(1))
+            if (time.time() < expires_at and hmac.compare_digest(
+                    temporary_password(username).encode('ascii'), password.encode('utf-8'))):
+                session.clear()
+                session.update(logged_in=True, username=username, temporary_expires_at=expires_at)
+                return redirect(destination)
         error = 'Invalid username or password.'
     return render_template('login.html', error=error, destination=destination)
+
+@app.route('/admin/temporary-access', methods=['GET', 'POST'])
+@login_required
+def temporary_access():
+    if not is_admin():
+        abort(403)
+
+    credentials = None
+    error = None
+    if request.method == 'POST':
+        submitted_token = request.form.get('csrf_token', '').encode('utf-8')
+        stored_token = session.get('temporary_access_csrf')
+        if not stored_token or not hmac.compare_digest(stored_token.encode('ascii'), submitted_token):
+            abort(400)
+
+        days = request.form.get('days', '')
+        if not re.fullmatch(r'[0-9]{1,4}', days) or not 1 <= int(days) <= MAX_TEMP_ACCESS_DAYS:
+            error = f'Enter a whole number from 1 to {MAX_TEMP_ACCESS_DAYS} days.'
+        else:
+            expires_at = int(time.time()) + int(days) * 86400
+            username = f'temp-{expires_at}-{secrets.token_hex(12)}'
+            credentials = {
+                'username': username,
+                'password': temporary_password(username),
+                'expires_at': datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
+            }
+
+    if 'temporary_access_csrf' not in session:
+        session['temporary_access_csrf'] = secrets.token_urlsafe(32)
+    return render_template('temporary_access.html', credentials=credentials, error=error,
+                           max_days=MAX_TEMP_ACCESS_DAYS, csrf_token=session['temporary_access_csrf'])
+
 
 @app.route('/logout')
 def logout():
@@ -457,7 +530,7 @@ def logout():
 @app.route('/')
 @login_required
 def portal_home():
-    return render_template('portal_home.html')
+    return render_template('portal_home.html', admin=is_admin())
 
 @app.route('/harmonizer')
 @login_required

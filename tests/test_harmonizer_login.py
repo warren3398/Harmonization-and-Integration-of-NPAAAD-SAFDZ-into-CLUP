@@ -41,3 +41,51 @@ def test_portal_login_returns_to_homepage(monkeypatch):
     assert client.get("/harmonizer").status_code == 200
     client.get("/logout")
     assert client.get("/").status_code == 302
+
+
+def test_temporary_access_requires_admin_and_expires_active_sessions(monkeypatch):
+    import re
+    from types import SimpleNamespace
+
+    started = 1_800_000_000
+    duration = 3 * 86400
+    clock = SimpleNamespace(time=lambda: started)
+    monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(module, "ADMIN_USERNAME", "owner@example.test")
+    monkeypatch.setattr(module, "ADMIN_PASSWORD_HASH", generate_password_hash("admin-password"))
+    monkeypatch.setattr(module, "LOGIN_USERNAME", "operator")
+    monkeypatch.setattr(module, "LOGIN_PASSWORD_HASH", generate_password_hash("ordinary-password"))
+    admin = module.app.test_client()
+    guest = module.app.test_client()
+    route = "/admin/temporary-access"
+
+    assert guest.get(route).status_code == 302
+    assert guest.post("/login", data={"username": "operator", "password": "ordinary-password"}).status_code == 302
+    assert guest.get(route).status_code == 403
+    guest.get("/logout")
+
+    assert admin.post("/login", data={"username": "owner@example.test", "password": "admin-password"}).status_code == 302
+    assert b"Temporary Access" in admin.get("/").data
+    assert admin.get(route).status_code == 200
+    assert admin.post(route, data={"days": "3"}).status_code == 400
+    with admin.session_transaction() as admin_session:
+        csrf_token = admin_session["temporary_access_csrf"]
+    invalid = admin.post(route, data={"days": "0", "csrf_token": csrf_token})
+    assert b"Enter a whole number" in invalid.data
+    issued = admin.post(route, data={"days": "3", "csrf_token": csrf_token})
+    assert issued.status_code == 200
+    username = re.search(rb'id="username"[^>]*value="([^"]+)"', issued.data)[1].decode()
+    password = re.search(rb'id="password"[^>]*value="([^"]+)"', issued.data)[1].decode()
+
+    credentials = {"username": username, "password": password}
+    assert b"Invalid username or password" in guest.post("/login", data={**credentials, "password": "wrong"}).data
+    clock.time = lambda: started + duration - 1
+    assert guest.post("/login", data=credentials).status_code == 302
+    assert guest.get("/harmonizer").status_code == 200
+    assert guest.get(route).status_code == 403
+
+    clock.time = lambda: started + duration
+    assert guest.get("/harmonizer").status_code == 302
+    assert guest.get("/api/gis-status").status_code == 401
+    assert b"Invalid username or password" in guest.post("/login", data=credentials).data
+    assert admin.get(route).status_code == 200

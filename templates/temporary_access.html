@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Temporary Access · ALMED GIS Tools Portal</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='portal.css') }}">
+</head>
+<body>
+  <header class="masthead">
+    <div class="header-inner">
+      <a class="brand" href="{{ url_for('portal_home') }}"><strong>ALMED GIS Tools Portal</strong></a>
+      <nav aria-label="Account">
+        <a href="{{ url_for('portal_home') }}">Home</a>
+        <a href="{{ url_for('logout') }}">Sign out</a>
+      </nav>
+    </div>
+  </header>
+  <main class="applications">
+    <h1>Temporary Access</h1>
+    <form method="post">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label for="days">Access duration in days</label>
+      <input id="days" name="days" type="number" min="1" max="{{ max_days }}" step="1" value="1" required>
+      <button class="button" type="submit">Generate credentials</button>
+      {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+    </form>
+    {% if credentials %}
+    <section aria-labelledby="credentials-title">
+      <h2 id="credentials-title">Generated credentials</h2>
+      <p>Copy the username and password before leaving this page.</p>
+      <p><label for="username">Username</label><br>
+        <input id="username" size="42" readonly value="{{ credentials.username }}"></p>
+      <p><label for="password">Password</label><br>
+        <input id="password" size="34" readonly value="{{ credentials.password }}"></p>
+      <p>Expires <time datetime="{{ credentials.expires_at }}">{{ credentials.expires_at | replace('T', ' ') | replace('+00:00', ' UTC') }}</time></p>
+    </section>
+    {% endif %}
+  </main>
+</body>
+</html>

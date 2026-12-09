@@ -19,6 +19,7 @@
         <a class="home-link" href="#home"><span aria-hidden="true">⌂</span> Home</a>
         <a href="#applications"><span aria-hidden="true">▦</span> Applications</a>
         <a href="#resources"><span aria-hidden="true">⇩</span> Resources</a>
+        {% if admin %}<a href="{{ url_for('temporary_access') }}">Temporary Access</a>{% endif %}
         <a href="#about"><span aria-hidden="true">ⓘ</span> About</a>
       </nav>
     </div>
